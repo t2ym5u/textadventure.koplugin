@@ -655,3 +655,192 @@ describe("v3 status line", function()
         assert.equal("-1/12", right)
     end)
 end)
+
+-- ---------------------------------------------------------------------------
+-- Damaged or crafted story files (audit 2026-12-08, M7). The story lives in a
+-- raw FFI byte array on the reader: an address the header or the code makes
+-- up must give a clean error, never a read or write outside the array.
+-- ---------------------------------------------------------------------------
+
+describe("damaged story files", function()
+    local function refused(story, what)
+        local vm, err = ZMachine.new(story, { cols = 40, seed = 1 })
+        assert.is_nil(vm)
+        assert.truthy(err and err:find(what, 1, true), err)
+    end
+    local function quitImage(v) local img = newImage(v or 5); img:op0(10); return img end
+
+    it("refuses a truncated story", function()
+        refused(quitImage():build():sub(1, 0x600), "static memory")   -- static base is 0x800
+        refused(quitImage():build():sub(1, 40), "not a story file")
+    end)
+
+    it("refuses a header whose tables lie outside the file", function()
+        local img = quitImage(); img:w(0x0E, SIZE + 0x100)
+        refused(img:build(), "static memory")
+        img = quitImage(); img:w(0x0C, 0xFFF0)
+        refused(img:build(), "global variables")
+        img = quitImage(); img:w(0x0A, DICT - 0x10)                     -- defaults run into static memory
+        refused(img:build(), "object table")
+        img = quitImage(); img:w(0x18, SIZE - 10)
+        refused(img:build(), "abbreviation table")
+        img = quitImage(); img:w(0x08, 0xFFFF)
+        refused(img:build(), "dictionary")
+        img = quitImage(); img:w(0x06, SIZE + 4)
+        refused(img:build(), "start address")
+        img = quitImage(); img:w(0x34, SIZE - 20)
+        refused(img:build(), "alphabet table")
+    end)
+
+    local function runs(img)
+        local vm = boot(img)
+        local st = vm:run()
+        return st, vm
+    end
+    local function fails(img, what)
+        local st, vm = runs(img)
+        assert.equal("error", st)
+        assert.truthy(vm.error_msg:find(what, 1, true), vm.error_msg)
+    end
+
+    it("stops on a jump past either end of the story", function()
+        local img = newImage(5)
+        img:op1(12, L(0x7000))                               -- jump forward, far past 0x2000
+        fails(img, "outside the story")
+        img = newImage(5)
+        img:op1(12, L(-0x1800))                              -- jump below address 0
+        fails(img, "outside the story")
+    end)
+
+    it("stops on an object number past the object table", function()
+        local img = newImage(5)
+        img:var(0xC0 + 11, L(60000), S(3))                   -- set_attr 60000 3
+        img:op0(10)
+        fails(img, "invalid object")
+        img = newImage(5)
+        img:op1(3, L(60000)); img:emit(img:global(0))        -- get_parent 60000
+        img:op0(10)
+        fails(img, "invalid object")
+        img = newImage(5)
+        img:var(0xC0 + 14, L(60000), S(1))                   -- insert_obj 60000 1
+        img:op0(10)
+        fails(img, "invalid object")
+    end)
+
+    it("stops on a property default or a property list out of range", function()
+        local img = newImage(3)
+        v3Objects(img)
+        img:var(0xC0 + 17, S(1), L(60000)); img:emit(img:global(0))   -- get_prop room 60000
+        img:op0(10)
+        fails(img, "property default")
+        -- the room's property list sits at the very end of the story, unterminated
+        img = newImage(3)
+        v3Objects(img)
+        img:w(OBJECTS + 62 + 7, SIZE - 3)
+        img.b[SIZE - 3] = 0; img.b[SIZE - 2] = 0xFF; img.b[SIZE - 1] = 0xFF
+        img:var(0xC0 + 17, S(1), S(1)); img:emit(img:global(0))       -- get_prop room 1
+        img:op0(10)
+        fails(img, "runs past the story")
+    end)
+
+    it("stops on tables that run past the story", function()
+        local function one(build, what)
+            local img = newImage(5)
+            build(img)
+            img:op0(10)
+            fails(img, what)
+        end
+        one(function(img) img:var(0xF7, S(1), L(SIZE - 0x100), L(0x1000), S(0x82)); img:emit(img:global(0)); img:br(true, 2) end,
+            "scan_table")
+        one(function(img) img:var(0xFD, L(SIZE - 0x100), L(0x600), L(0x200)) end, "copy_table")
+        one(function(img) img:var(0xFE, L(SIZE - 0x100), L(0x200)) end, "print_table")
+        one(function(img) img:var(0xFC, L(SIZE - 0x100), L(0x200), S(0), L(0x600)) end, "encode_text")
+    end)
+
+    it("keeps a dictionary that runs past the story from crashing the UI", function()
+        local img = newImage(5)
+        img.b[DICT] = 0; img.b[DICT + 1] = 9; img:w(DICT + 2, 30000)    -- 30000 entries of 9 bytes
+        img:op0(10)
+        local vm = boot(img)
+        assert.equal(0, vm:lookup("lamp"))
+        assert.is_false(vm:isFrench())
+    end)
+
+    it("keeps the last globals usable when the table ends dynamic memory", function()
+        local img = newImage(5)
+        img:w(0x0C, DICT - 2)                                -- only global 0 is dynamic
+        img:var(0xCD, S(16 + 239), L(0x1234))                -- store g239 (past the story's tables)
+        img:op1(14, S(16 + 239)); img:emit(16)               -- load g239 -> g0
+        img:op0(10)
+        local st, vm = runs(img)
+        assert.equal("quit", st)
+        assert.equal(0x1234, vm.rw(DICT - 2))
+    end)
+
+    it("refuses a damaged save instead of raising", function()
+        local img = newImage(5)
+        local text, parse = 0x0400, 0x0480
+        img.b[text] = 60; img.b[parse] = 10
+        img:var(0xE4, L(text), L(parse)); img:emit(img:global(0))
+        img:op0(10)
+        local vm = boot(img)
+        assert.equal("input", vm:run())
+        local data = vm:saveQuetzal(true, "x")
+        -- the first frame claims 65535 stack values the chunk does not have
+        local s = data:find("Stks", 1, true)
+        local bad = data:sub(1, s + 13) .. "\255\255" .. data:sub(s + 16)
+        local vm2 = boot(img)
+        local ok, err = vm2:resumeFrom(bad)
+        assert.is_false(ok)
+        assert.truthy(err)
+        -- the same file handed to the restore opcode
+        local vm3 = boot(img)
+        vm3:run()
+        vm3:setState("restore")
+        local st, rerr = vm3:finishRestore(bad)
+        assert.truthy(rerr)
+        assert.are_not.equal("restore", st)
+        local ok2 = vm2:resumeFrom("FORM\0\0\0\4IFZS")
+        assert.is_false(ok2)
+    end)
+end)
+
+describe("a story that keeps running", function()
+    local function loopImage()
+        local img = newImage(5)
+        img:op1(12, L(-1))                                   -- jump to itself
+        return img
+    end
+
+    it("returns 'running' after each slice, and stops when asked", function()
+        local vm = boot(loopImage())
+        vm.slice_time = 0.01
+        assert.equal("running", vm:run())
+        assert.equal("running", vm:getState())
+        assert.equal("running", vm:run())
+        assert.equal("error", vm:stop("stopped"))
+        assert.equal("stopped", vm.error_msg)
+        assert.equal("error", vm:run())
+    end)
+
+    it("still ends on the step budget, counted over the slices", function()
+        local vm = boot(loopImage())
+        vm.slice_time = 0.001
+        local st, calls = nil, 0
+        repeat st = vm:run(200000); calls = calls + 1 until st ~= "running" or calls > 10000
+        assert.equal("error", st)
+        assert.truthy(vm.error_msg:find("too long", 1, true))
+        local vm2 = boot(loopImage())
+        assert.equal("error", vm2:run(100000))                -- no slices: one call
+    end)
+
+    it("runs a normal story through in one call", function()
+        local img = newImage(5)
+        img:var(0xE6, L(42))
+        img:op0(10)
+        local vm = boot(img)
+        vm.slice_time = 1
+        assert.equal("quit", vm:run())
+        assert.equal("42", vm:takeOutput())
+    end)
+end)

@@ -15,6 +15,8 @@
 --   "restore" -- restore opcode: vm:finishRestore(quetzal_bytes_or_nil)
 --   "quit"    -- the story ended
 --   "error"   -- vm.error_msg says why
+--   "running" -- only with vm.slice_time set: the slice is used up, call
+--                vm:run() again later (or vm:stop())
 -- Lower-window text is collected and handed over by vm:takeOutput(); the upper
 -- window (v4+) is a character grid read with vm:getUpperLines(), the v3 status
 -- line comes from vm:getStatusLine().
@@ -102,16 +104,91 @@ local A2 = " \n0123456789.,!?_#'\"/\\-:()"   -- z-chars 6..31 (6 = escape, 7 = n
 -- Construction
 -- ---------------------------------------------------------------------------
 
+-- Memory safety. The story lives in a raw FFI byte array: an index out of it
+-- reads or writes whatever lies next to it, or crashes KOReader. Every access
+-- is kept inside the array without a check on each byte read (the main loop
+-- is hot on a slow reader):
+--  * the header tables are checked once, at load (validateHeader): a story
+--    whose header points outside the file is refused with a message;
+--  * the array is max(size, 64 KB) + MEM_PAD bytes, zero-filled past the
+--    story: an address made of a 16-bit word (loadw, loadb, a property table,
+--    a global) plus at most a few hundred bytes cannot leave it;
+--  * the pc is checked once per instruction (pc < size): an instruction and
+--    its operands, store and branch bytes are read at most ~25 bytes on;
+--  * addresses that can go further (objects, property lists, dictionaries,
+--    scan_table, copy_table, print_table, encode_text) are checked where
+--    they are made, and every write goes through wb/ww (checked against the
+--    story size) except the globals, which the header check keeps inside.
+-- A check that fails raises { zerr = ... }, which run() turns into the
+-- "error" state with a message.
+local MEM_PAD = 1024
+
+-- Returns nil, or why the story file cannot be run. `story` is at least 64
+-- bytes long.
+local function validateHeader(story, version)
+    local size = #story
+    local function rw(a) return sbyte(story, a + 1) * 256 + sbyte(story, a + 2) end
+    local static_base = rw(0x0E)
+    if static_base < 64 or static_base > size then
+        return "static memory starts outside the file"
+    end
+    local globals = rw(0x0C)
+    if globals < 64 or globals >= static_base then
+        return "global variables outside dynamic memory"
+    end
+    local obj_table = rw(0x0A)
+    if obj_table < 64 or obj_table + (version <= 3 and 62 or 126) > static_base then
+        return "object table outside dynamic memory"
+    end
+    local abbrev = rw(0x18)
+    if abbrev ~= 0 and abbrev + 192 > size then
+        return "abbreviation table outside the file"
+    end
+    local dict = rw(0x08)
+    if dict < 64 or dict + 4 > size then
+        return "dictionary outside the file"
+    end
+    local pc = rw(0x06)
+    if pc < 64 or pc >= size then
+        return "start address outside the file"
+    end
+    if version >= 5 then
+        local alpha = rw(0x34)
+        if alpha ~= 0 and (alpha < 64 or alpha + 78 > size) then
+            return "alphabet table outside the file"
+        end
+        local ext = rw(0x36)
+        if ext ~= 0 then
+            if ext < 64 or ext + 2 > size then return "header extension outside the file" end
+            if rw(ext) >= 3 then
+                if ext + 8 > size then return "header extension outside the file" end
+                local utab = rw(ext + 6)
+                if utab ~= 0 and (utab < 64 or utab + 1 > size
+                                  or utab + 1 + 2 * sbyte(story, utab + 1) > size) then
+                    return "unicode table outside the file"
+                end
+            end
+        end
+    end
+    return nil
+end
+ZMachine.validateHeader = validateHeader
+
 -- story: the story file as a Lua string. opts.cols / opts.rows: screen size in
 -- characters reported to the game; opts.seed: random seed.
 function ZMachine.new(story, opts)
     opts = opts or {}
+    if type(story) ~= "string" then return nil, "not a story file" end
     local version = sbyte(story, 1)
     if not version or #story < 64 then
         return nil, "not a story file"
     end
     if version < 3 or version == 6 or version > 8 then
         return nil, "unsupported Z-machine version " .. tostring(version)
+    end
+    local bad = validateHeader(story, version)
+    if bad then
+        return nil, "damaged story file (" .. bad .. ")"
     end
 
     local vm = setmetatable({}, ZMachine)
@@ -135,16 +212,24 @@ function ZMachine:_build()
     local size = self.size
 
     -- memory -------------------------------------------------------------
+    -- See "Memory safety" above: the array runs past the story, zero-filled.
+    local alloc = math.max(size, 0x10000) + MEM_PAD
     local mem
     if has_ffi then
-        mem = ffi.new("uint8_t[?]", size + 8)
+        mem = ffi.new("uint8_t[?]", alloc)
         ffi.copy(mem, story, size)
     else
         mem = {}
         for i = 0, size - 1 do mem[i] = sbyte(story, i + 1) end
-        for i = size, size + 7 do mem[i] = 0 end
+        for i = size, alloc - 1 do mem[i] = 0 end
     end
     vm.mem = mem
+    -- Zero the bytes past the story again (restart): a global write may have
+    -- landed there.
+    local function clearPad()
+        if has_ffi then ffi.fill(mem + size, alloc - size, 0)
+        else for i = size, alloc - 1 do mem[i] = 0 end end
+    end
 
     local function rw(a) return mem[a] * 256 + mem[a + 1] end
     local function ww(a, v)
@@ -157,6 +242,12 @@ function ZMachine:_build()
     end
     local function signed(v) if v >= 32768 then return v - 65536 end return v end
     local function fail(msg) error({ zerr = msg }) end
+    -- Fails unless the n bytes from a are all inside the story.
+    local function checkRange(a, n, what)
+        if a < 0 or a + n > size then
+            fail(string.format("%s out of range: %d", what, a))
+        end
+    end
     vm.rw, vm.ww, vm.wb = rw, ww, wb
 
     -- header values that never change
@@ -503,7 +594,12 @@ function ZMachine:_build()
     -- ---------------------------------------------------------------------
     -- Objects
     -- ---------------------------------------------------------------------
-    local function objAddr(o) return obj_base + o * obj_size end
+    -- o is 0..65535: its entry must lie inside the story.
+    local function objAddr(o)
+        local a = obj_base + o * obj_size
+        if a + obj_size > size then fail("invalid object " .. o) end
+        return a
+    end
     local function parentOf(o)
         if o == 0 then return 0 end
         local a = objAddr(o)
@@ -548,7 +644,7 @@ function ZMachine:_build()
         local m = 2 ^ (7 - n % 8)
         local b = mem[a]
         local has = floor(b / m) % 2 == 1
-        if on and not has then mem[a] = b + m elseif not on and has then mem[a] = b - m end
+        if on and not has then wb(a, b + m) elseif not on and has then wb(a, b - m) end
     end
     vm.testAttr = testAttr
 
@@ -604,6 +700,7 @@ function ZMachine:_build()
         if o == 0 then return nil end
         local a = firstProp(o)
         while true do
+            if a >= size then fail("property list of object " .. o .. " runs past the story") end
             local n, d, l = propHeader(a)
             if n == 0 then return nil end
             if n == p then return d, l end
@@ -650,6 +747,7 @@ function ZMachine:_build()
         local first = d + nsep + 4
         local map = {}
         local klen = version <= 3 and 4 or 6
+        if count > 0 then checkRange(first, (count - 1) * elen + klen, "dictionary") end
         for i = 0, count - 1 do
             local a = first + i * elen
             local key = {}
@@ -667,7 +765,9 @@ function ZMachine:_build()
     vm.lookup = function(_, word)
         local codes = {}
         for _, cp in ipairs(utf8codes(word)) do codes[#codes + 1] = toZscii(lowerCp(cp)) or 63 end
-        return lookup(dict_main, codes, 1, #codes)
+        -- Called by the UI, outside run(): a damaged dictionary finds nothing.
+        local ok, a = pcall(lookup, dict_main, codes, 1, #codes)
+        return ok and a or 0
     end
 
     local function tokenise(text, parse, d, flag)
@@ -677,7 +777,7 @@ function ZMachine:_build()
         if version <= 4 then
             start = text + 1
             len = 0
-            while mem[start + len] ~= 0 and start + len < size do len = len + 1 end
+            while start + len < size and mem[start + len] ~= 0 do len = len + 1 end
         else
             start = text + 2
             len = mem[text + 1]
@@ -806,6 +906,7 @@ function ZMachine:_build()
         return concat(t)
     end
     local function setDyn(s)
+        if #s < static_base then fail("memory image too short") end
         if has_ffi then
             ffi.copy(mem, s, static_base)
         else
@@ -869,7 +970,9 @@ function ZMachine:_build()
     op2[17] = function() -- get_prop
         local d, l = findProp(ops[1], ops[2])
         if not d then
-            storeResult(rw(obj_table + 2 * (ops[2] - 1)))
+            local a = obj_table + 2 * (ops[2] - 1)   -- property default
+            checkRange(a, 2, "property default")
+            storeResult(rw(a))
         elseif l == 1 then
             storeResult(mem[d])
         else
@@ -1069,6 +1172,7 @@ function ZMachine:_build()
         local found = 0
         for i = 0, len - 1 do
             local a = t + i * step
+            checkRange(a, words and 2 or 1, "scan_table")
             local v = words and rw(a) or mem[a]
             if v == x then found = a; break end
         end
@@ -1084,12 +1188,14 @@ function ZMachine:_build()
     opv[28] = function() -- encode_text
         local text, len, from, coded = ops[1], ops[2], ops[3], ops[4]
         local codes = {}
+        checkRange(text + from, len, "encode_text")
         for i = 0, len - 1 do codes[i + 1] = mem[text + from + i] end
         local e = encodeWord(codes, 1, len)
         for i = 1, #e do wb(coded + i - 1, sbyte(e, i)) end
     end
     opv[29] = function() -- copy_table
         local first, second, n = ops[1], ops[2], signed(ops[3])
+        if second ~= 0 then checkRange(first, math.abs(n), "copy_table") end
         if second == 0 then
             for i = 0, math.abs(n) - 1 do wb(first + i, 0) end
         elseif n < 0 or first > second then
@@ -1103,6 +1209,7 @@ function ZMachine:_build()
         local h = nops >= 3 and ops[3] or 1
         local skip = nops >= 4 and ops[4] or 0
         local r0, c0 = cur_row, cur_col
+        if h > 0 and w > 0 then checkRange(t, (h - 1) * (w + skip) + w, "print_table") end
         for r = 0, h - 1 do
             if r > 0 then
                 if window == 1 then cur_row, cur_col = r0 + r, c0 else printZscii(13) end
@@ -1225,6 +1332,9 @@ function ZMachine:_build()
 
     -- The extended form (v5+) has its own decode: opcode number, then types.
     local function step2()
+        -- The one check on the pc (see "Memory safety"): an instruction is
+        -- read at most ~25 bytes past it, inside the array's padding.
+        if pc >= size or pc < 0 then fail(string.format("jump outside the story: %d", pc)) end
         local op = mem[pc]
         if op == 0xBE and version >= 5 then
             instr_pc = pc
@@ -1268,6 +1378,7 @@ function ZMachine:_build()
         undo_snaps = {}
         state = "running"
         vm.pending = nil
+        vm.steps_used = 0
     end
 
     function vm:restart()
@@ -1275,6 +1386,7 @@ function ZMachine:_build()
         if has_ffi then ffi.copy(mem, story, size) else
             for i = 0, size - 1 do mem[i] = sbyte(story, i + 1) end
         end
+        clearPad()
         initHeader(f2)
         self:_resetState()
         self.cleared = true
@@ -1315,7 +1427,9 @@ function ZMachine:_build()
     function vm:getStatusLine()
         if version > 3 then return nil end
         local loc = readVar(16)
-        local name = loc ~= 0 and self:objName(loc) or ""
+        -- Called by the UI, outside run(): an invalid object shows no name.
+        local ok, name = pcall(self.objName, self, loc)
+        if not ok then name = "" end
         local right
         if band(mem[1], 2) ~= 0 then
             local h, m = readVar(17), readVar(18)
@@ -1383,21 +1497,75 @@ function ZMachine:_reset()
     self:_resetState()
 end
 
+local function errorText(err)
+    return type(err) == "table" and err.zerr or tostring(err)
+end
+
+-- Runs fn(...) protected: on an error the machine goes to the "error" state.
+-- Returns whether fn went through.
+local function protect(vm, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        vm:setState("error")
+        vm.error_msg = errorText(err)
+    end
+    return ok
+end
+
+-- Steps the machine may run between two inputs before it is stopped as stuck.
+ZMachine.MAX_STEPS = 50000000
+-- Steps run between two looks at the clock.
+local CHUNK = 20000
+
 -- Run until the machine needs something. Returns its state.
+-- With vm.slice_time (seconds) set, run() also stops once it has run that
+-- long and returns "running": a story stuck in a loop then does not freeze
+-- the reader for minutes. The caller lets the UI work, then calls run() again
+-- to go on, or vm:stop() to give up. budget: steps allowed before the "ran
+-- too long" error (default MAX_STEPS), counted over the slices since the
+-- machine last stopped for something.
 function ZMachine:run(budget)
     if self:getState() ~= "running" then return self:getState() end
-    local ok, err = pcall(self._run, self, budget or 50000000)
-    if not ok then
-        self:setState("error")
-        self.error_msg = type(err) == "table" and err.zerr or tostring(err)
-        return "error"
+    local limit = budget or ZMachine.MAX_STEPS
+    local slice = self.slice_time
+    local t0 = slice and os.clock()
+    local used = self.steps_used or 0
+    while true do
+        local n = limit - used
+        if n > CHUNK then n = CHUNK end
+        local ok, done = pcall(self._run, self, n)
+        if not ok then
+            self.steps_used = 0
+            self:setState("error")
+            self.error_msg = errorText(done)
+            return "error"
+        end
+        if done then
+            self.steps_used = 0
+            return self:getState()
+        end
+        used = used + n
+        if used >= limit then
+            self.steps_used = 0
+            self:setState("error")
+            self.error_msg = "the story ran too long without asking for input"
+            return "error"
+        end
+        if slice and os.clock() - t0 >= slice then
+            self.steps_used = used
+            return "running"
+        end
     end
-    if err == false then
-        self:setState("error")
-        self.error_msg = "the story ran too long without asking for input"
-        return "error"
-    end
-    return self:getState()
+end
+
+-- Gives up on a story that keeps running (after run() returned "running"):
+-- the machine goes to the "error" state with msg.
+function ZMachine:stop(msg)
+    if self:getState() ~= "running" then return self:getState() end
+    self.steps_used = 0
+    self:setState("error")
+    self.error_msg = msg or "stopped"
+    return "error"
 end
 
 -- Line input as UTF-8. Echoes it into the transcript, lower-cases it, maps it
@@ -1411,19 +1579,14 @@ function ZMachine:sendLine(text)
         local z = self.toZscii(lowerCp(cp))
         codes[#codes + 1] = z or 63
     end
-    local ok, err = pcall(self._finishLine, self, codes)
-    if not ok then
-        self:setState("error")
-        self.error_msg = type(err) == "table" and err.zerr or tostring(err)
-        return "error"
-    end
+    if not protect(self, self._finishLine, self, codes) then return "error" end
     return self:run()
 end
 
 -- One key: a ZSCII code (13 = Enter, 129..132 = cursor keys, 27 = Escape).
 function ZMachine:sendChar(z)
     if self:getState() ~= "char" then return self:getState() end
-    self:_finishChar(z)
+    if not protect(self, self._finishChar, self, z) then return "error" end
     return self:run()
 end
 
@@ -1438,7 +1601,9 @@ end
 function ZMachine:finishSave(ok)
     if self:getState() ~= "save" then return self:getState() end
     self:setState("running")
-    if self.version <= 3 then self:branch(ok) else self:storeResult(ok and 1 or 0) end
+    if not protect(self, function()
+        if self.version <= 3 then self:branch(ok) else self:storeResult(ok and 1 or 0) end
+    end) then return "error" end
     return self:run()
 end
 
@@ -1449,15 +1614,19 @@ function ZMachine:finishRestore(data)
     local ok = false
     local err
     if data then
-        ok, err = Quetzal.load(self, data)
+        local pok
+        pok, ok, err = pcall(Quetzal.load, self, data)
+        if not pok then ok, err = false, "damaged save file" end
     end
     self:setState("running")
-    if ok then
-        -- continue at the save instruction's branch/store, "restored" = 2
-        if self.version <= 3 then self:branch(true) else self:storeResult(2) end
-    else
-        if self.version <= 3 then self:branch(false) else self:storeResult(0) end
-    end
+    if not protect(self, function()
+        if ok then
+            -- continue at the save instruction's branch/store, "restored" = 2
+            if self.version <= 3 then self:branch(true) else self:storeResult(2) end
+        else
+            if self.version <= 3 then self:branch(false) else self:storeResult(0) end
+        end
+    end) then return "error", err end
     return self:run(), err
 end
 
@@ -1471,7 +1640,8 @@ end
 
 -- Load an automatic (resume) save: returns ok, err, extra.
 function ZMachine:resumeFrom(data)
-    local ok, err, info = ZMachine.Quetzal.load(self, data)
+    local pok, ok, err, info = pcall(ZMachine.Quetzal.load, self, data)
+    if not pok then return false, "damaged save file" end
     if not ok then return false, err end
     if not info.resume then return false, "not a resume file" end
     self:setState("running")
@@ -1642,6 +1812,7 @@ function Quetzal.load(vm, data)
     else
         return false, "missing memory chunk"
     end
+    if #dyn ~= static_base then return false, "damaged memory chunk" end
 
     -- stacks
     local s = chunks.Stks

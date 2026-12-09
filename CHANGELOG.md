@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.1.11] - 2026-12-09
+
+### Fixed
+- A damaged or crafted story file can no longer read or write memory outside
+  the story (which could crash KOReader): a story whose header points outside
+  the file is refused with a message when it opens, and a bad address met
+  while playing (jump, object, property, table, dictionary) stops the story
+  with an error instead. A damaged save file is refused instead of raising.
+- A story stuck in a loop no longer freezes the reader for minutes: the story
+  runs in one-second slices with KOReader free in between, the status line
+  says "The story is running…", and after a few seconds a dialog offers to
+  stop it.
+- Sleep pauses the game's timers and play time, as in the other games.
+
+### Changed
+- Picks up game-common 1.23.0: timers and play time stop while the reader
+  sleeps, and a saved game that can no longer be read offers to start a new
+  one instead of keeping the game from opening.
+
+
 ## [1.1.10] - 2026-12-09
 
 ### Changed

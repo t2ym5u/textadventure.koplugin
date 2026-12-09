@@ -52,6 +52,12 @@ local DEFAULT_FONT_SIZE = 20
 local PARTY_FONT_SIZE   = 26   -- multiplayer: read across a table
 local MAX_TRANSCRIPT    = 16000   -- bytes of scrollback kept (and autosaved)
 local MAX_HISTORY       = 30
+-- A story stuck in a loop must not freeze the reader: the machine runs in
+-- slices of SLICE_SECONDS, the screen lets KOReader work in between (taps,
+-- repaints, sleep), and after BUSY_SLICES slices in a row the reader is
+-- offered to stop the story. A normal turn takes far less than one slice.
+local SLICE_SECONDS     = 1
+local BUSY_SLICES       = 3
 
 local READ_FACE   = "NotoSerif-Regular.ttf"
 local HEADER_FACE = "infont"      -- DroidSansMono: the upper window is a character grid
@@ -589,6 +595,8 @@ function TextAdventureScreen:runVM(fn, resumed)
     local vm = self.vm
     local prev = self.transcript or ""
     local cut = prev:match(".*()\n") or 0      -- start of the prompt line
+    self.run_token = nil                        -- a pending slice is now stale
+    vm.slice_time = SLICE_SECONDS
     local state = fn()
     local out = vm:takeOutput()
     if vm.cleared then
@@ -622,7 +630,53 @@ function TextAdventureScreen:runVM(fn, resumed)
         os.remove(self:autosavePath(self.story.key))
         self.plugin:saveSetting(self:key("in_game"), false)
     end
+    if state == "running" then
+        self:continueVM(vm)
+    else
+        self.busy_slices = 0
+        self:closeBusy()
+    end
     return state
+end
+
+-- The machine stopped at the end of a slice, still running: run the next
+-- slice once KOReader has handled what is waiting (a tap on Stop...).
+function TextAdventureScreen:continueVM(vm)
+    local token = {}
+    self.run_token = token
+    self.busy_slices = (self.busy_slices or 0) + 1
+    if self.busy_slices >= BUSY_SLICES and not self.busy_dlg then self:showBusy(vm) end
+    self:schedule(0.05, function()
+        if self.run_token ~= token or self.vm ~= vm or vm:getState() ~= "running" then return end
+        local state = self:runVM(function() return vm:run() end, true)
+        if state ~= "running" then self:afterTurn() end
+    end)
+end
+
+function TextAdventureScreen:showBusy(vm)
+    self.busy_dlg = ConfirmBox:new{
+        text = _("The story has been running for a while without asking for anything: it may be stuck in a loop."),
+        ok_text = _("Stop the story"),
+        cancel_text = _("Wait"),
+        ok_callback = function()
+            self.busy_dlg = nil
+            if self.vm ~= vm or vm:getState() ~= "running" then return end
+            self:runVM(function() return vm:stop(_("stopped by the reader")) end, true)
+            self:afterTurn()
+        end,
+        cancel_callback = function()
+            self.busy_dlg = nil
+            self.busy_slices = 0   -- asked again a few slices later
+        end,
+    }
+    UIManager:show(self.busy_dlg)
+end
+
+function TextAdventureScreen:closeBusy()
+    if self.busy_dlg then
+        UIManager:close(self.busy_dlg)
+        self.busy_dlg = nil
+    end
 end
 
 function TextAdventureScreen:autosave()
@@ -1113,6 +1167,7 @@ function TextAdventureScreen:updatePageStatus()
     local st = self.vm:getState()
     local msg
     if st == "char" then msg = _("Press a key")
+    elseif st == "running" then msg = _("The story is running…")
     elseif st == "quit" then msg = _("The story has ended.")
     elseif st == "error" then msg = _("The story stopped on an error.")
     end
@@ -1189,6 +1244,7 @@ end
 
 function TextAdventureScreen:onLibrary()
     self:autosave()
+    self:closeBusy()
     self.vm = nil
     self.tb = nil
     self.mode = "library"
@@ -1224,13 +1280,18 @@ end
 
 function TextAdventureScreen:onSuspend()
     if self.mode == "game" then self:autosave() end
+    -- ScreenBase pauses the timers and the play time (game-common 1.23.0).
+    -- onResume is ScreenBase's own.
+    if ScreenBase.onSuspend then ScreenBase.onSuspend(self) end
 end
 
 function TextAdventureScreen:closeScreen()
     if self.mode == "game" and self.vm then
         self:autosave()
+        self:closeBusy()
         local st = self.vm:getState()
-        self.plugin:saveSetting(self:key("in_game"), st == "input" or st == "char")
+        -- Still running (a long turn): back to the last automatic save.
+        self.plugin:saveSetting(self:key("in_game"), st == "input" or st == "char" or st == "running")
     else
         self.plugin:saveSetting(self:key("in_game"), false)
     end
