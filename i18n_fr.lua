@@ -48,7 +48,6 @@ return {
     ["Out"] = { fr = "Sortir", es = "Salir", de = "Hinaus" },
     ["Look"] = { fr = "Regarder", es = "Mirar", de = "Schauen" },
     ["Inventory"] = { fr = "Inventaire", es = "Inventario", de = "Inventar" },
-    ["Wait"] = { fr = "Attendre", es = "Esperar", de = "Warten" },
     ["Again"] = { fr = "Encore", es = "Otra vez", de = "Nochmal" },
     ["More…"] = { fr = "Plus…", es = "Más…", de = "Mehr…" },
     ["More commands"] = { fr = "Autres commandes", es = "Más órdenes", de = "Weitere Befehle" },

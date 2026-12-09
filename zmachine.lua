@@ -117,8 +117,11 @@ local A2 = " \n0123456789.,!?_#'\"/\\-:()"   -- z-chars 6..31 (6 = escape, 7 = n
 --    its operands, store and branch bytes are read at most ~25 bytes on;
 --  * addresses that can go further (objects, property lists, dictionaries,
 --    scan_table, copy_table, print_table, encode_text) are checked where
---    they are made, and every write goes through wb/ww (checked against the
---    story size) except the globals, which the header check keeps inside.
+--    they are made;
+--  * every write stays below static memory (Standard 1.1: only dynamic
+--    memory is writable): wb/ww check against static_base, and a global
+--    variable whose slot lies past it cannot be written (the header check
+--    only makes the globals table START in dynamic memory).
 -- A check that fails raises { zerr = ... }, which run() turns into the
 -- "error" state with a message.
 local MEM_PAD = 1024
@@ -224,20 +227,27 @@ function ZMachine:_build()
         for i = size, alloc - 1 do mem[i] = 0 end
     end
     vm.mem = mem
-    -- Zero the bytes past the story again (restart): a global write may have
-    -- landed there.
+    -- Zero the bytes past the story again (restart). Nothing writes there
+    -- any more (every write stays below static memory); kept as a guard.
     local function clearPad()
         if has_ffi then ffi.fill(mem + size, alloc - size, 0)
         else for i = size, alloc - 1 do mem[i] = 0 end end
     end
 
     local function rw(a) return mem[a] * 256 + mem[a + 1] end
+    -- Only dynamic memory (below static_base, which validateHeader keeps
+    -- inside the story) is writable.
+    local dyn_end = rw(0x0E)
     local function ww(a, v)
-        if a < 0 or a + 1 >= size then error({ zerr = string.format("word write out of range: %d", a) }) end
+        if a < 0 or a + 1 >= dyn_end then
+            error({ zerr = string.format("word write outside dynamic memory: %d", a) })
+        end
         mem[a] = floor(v / 256) % 256; mem[a + 1] = v % 256
     end
     local function wb(a, v)
-        if a < 0 or a >= size then error({ zerr = string.format("byte write out of range: %d", a) }) end
+        if a < 0 or a >= dyn_end then
+            error({ zerr = string.format("byte write outside dynamic memory: %d", a) })
+        end
         mem[a] = v % 256
     end
     local function signed(v) if v >= 32768 then return v - 65536 end return v end
@@ -251,8 +261,11 @@ function ZMachine:_build()
     vm.rw, vm.ww, vm.wb = rw, ww, wb
 
     -- header values that never change
-    local static_base = rw(0x0E)
+    local static_base = dyn_end
     local globals = rw(0x0C)
+    -- Address of the first global word that would reach static memory: a
+    -- story whose globals table ends past static_base cannot write those.
+    local globals_limit = static_base - 1
     local obj_table = rw(0x0A)
     local abbrev_table = rw(0x18)
     local dict_main = rw(0x08)
@@ -368,6 +381,7 @@ function ZMachine:_build()
             stk[cur_fp + v] = x; return
         end
         local a = globals + 2 * (v - 16)
+        if a >= globals_limit then fail("write to global " .. (v - 16) .. " in static memory") end
         mem[a] = floor(x / 256); mem[a + 1] = x % 256
     end
     -- "indirect" variable references (store, load, inc, dec, pull...): the

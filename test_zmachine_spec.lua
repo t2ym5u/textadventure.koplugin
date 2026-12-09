@@ -766,15 +766,56 @@ describe("damaged story files", function()
         assert.is_false(vm:isFrench())
     end)
 
-    it("keeps the last globals usable when the table ends dynamic memory", function()
+    -- Only dynamic memory is writable (Standard 1.1). The header check only
+    -- keeps the globals table from STARTING in static memory: a global whose
+    -- slot lies past static_base used to be written there (2026-12-09).
+    it("writes the globals that are dynamic, refuses those in static memory", function()
         local img = newImage(5)
         img:w(0x0C, DICT - 2)                                -- only global 0 is dynamic
-        img:var(0xCD, S(16 + 239), L(0x1234))                -- store g239 (past the story's tables)
-        img:op1(14, S(16 + 239)); img:emit(16)               -- load g239 -> g0
+        img:var(0xCD, S(16), L(0x1234))                      -- store g0
         img:op0(10)
         local st, vm = runs(img)
         assert.equal("quit", st)
         assert.equal(0x1234, vm.rw(DICT - 2))
+        img = newImage(5)
+        img:w(0x0C, DICT - 2)
+        img:var(0xCD, S(16 + 1), L(0x1234))                  -- store g1: static memory
+        img:op0(10)
+        st, vm = runs(img)
+        assert.equal("error", st)
+        assert.truthy(vm.error_msg:find("static memory", 1, true), vm.error_msg)
+        assert.equal(0, vm.rw(DICT))
+        img = newImage(5)
+        img:w(0x0C, DICT - 2)
+        img:op1(5, S(16 + 239))                              -- inc g239 (past the story's tables)
+        img:op0(10)
+        fails(img, "static memory")
+        img = newImage(5)
+        img:w(0x0C, DICT - 1)                                -- g0 straddles static_base
+        img:var(0xCD, S(16), L(0x1234))
+        img:op0(10)
+        fails(img, "static memory")
+    end)
+
+    it("refuses table writes into static memory", function()
+        local function one(build, what)
+            local img = newImage(5)
+            build(img)
+            img:op0(10)
+            fails(img, what)
+        end
+        one(function(img) img:var(0xE1, L(DICT - 2), S(1), L(7)) end, "outside dynamic memory")   -- storew
+        one(function(img) img:var(0xE2, L(DICT), S(0), S(7)) end, "outside dynamic memory")       -- storeb
+        one(function(img) img:var(0xFD, L(0x600), L(DICT - 4), S(8)) end, "outside dynamic memory") -- copy_table
+        -- the last dynamic byte and word stay writable
+        local img = newImage(5)
+        img:var(0xE1, L(DICT - 2), S(0), L(0xBEEF))          -- storew
+        img:var(0xE2, L(DICT - 3), S(0), S(9))               -- storeb
+        img:op0(10)
+        local st, vm = runs(img)
+        assert.equal("quit", st)
+        assert.equal(0xBEEF, vm.rw(DICT - 2))
+        assert.equal(9, vm.mem[DICT - 3])
     end)
 
     it("refuses a damaged save instead of raising", function()

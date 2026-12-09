@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.1.12] - 2026-12-09
+
+### Fixed
+- A story can no longer write into its static memory, which the Z-machine
+  standard keeps read-only: a write there (a global variable whose slot lies
+  past the start of static memory, storew, storeb, copy_table and the other
+  table writes) stops the story with an error. Checked against 12 real
+  stories, which all still play, with no measurable slowdown.
+
+### Changed
+- Picks up game-common 1.24.0: the shared Display setting (larger text,
+  thicker grid lines, landscape controls on the left), Records and Daily
+  Challenge solves, board zoom where cells are small.
+
+
 ## [1.1.11] - 2026-12-09
 
 ### Fixed
